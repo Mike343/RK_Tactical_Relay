@@ -403,7 +403,7 @@ func (s *relayServer) broadcastLoop(ctx context.Context) {
 	}
 }
 
-func (s *relayServer) acceptHello(ws *webSocket, remote string, msg wireMessage) (*relayClient, bool) {
+func (s *relayServer) acceptHello(ws *webSocket, remote, agent string, msg wireMessage) (*relayClient, bool) {
 	if !msg.Protocol.ok || (msg.Protocol.v != float64(protocol) && msg.Protocol.v != float64(snapshotVersion)) {
 		s.logEvent("REJECT address=%s reason=unsupported_protocol", remote)
 		_ = ws.writeFrame(wsText, []byte(`{"type":"error","message":"unsupported protocol"}`))
@@ -445,15 +445,16 @@ func (s *relayServer) acceptHello(ws *webSocket, remote string, msg wireMessage)
 	users := len(s.clients)
 	s.mu.Unlock()
 	for _, old := range replaced {
+		old.WS.because("replaced: the same pilot id connected again")
 		old.WS.closeWith(4001, "identity reconnected")
 		s.logEvent("REPLACED name=%q id=%s address=%s reason=identity_reconnected", old.Name, old.ID, old.IP)
 	}
 	c.Client = cleanText(string(msg.Client), 80)
 	c.Protocol = uint32(msg.Protocol.v)
 	if c.Name != name {
-		s.logEvent("CONNECT name=%q renamed=%q id=%s address=%s users=%d proto=%d client=%q", name, c.Name, id, remote, users, c.Protocol, c.Client)
+		s.logEvent("CONNECT name=%q renamed=%q id=%s address=%s users=%d proto=%d client=%q agent=%q", name, c.Name, id, remote, users, c.Protocol, c.Client, agent)
 	} else {
-		s.logEvent("CONNECT name=%q id=%s address=%s users=%d proto=%d client=%q", name, id, remote, users, c.Protocol, c.Client)
+		s.logEvent("CONNECT name=%q id=%s address=%s users=%d proto=%d client=%q agent=%q", name, id, remote, users, c.Protocol, c.Client, agent)
 	}
 	welcome := struct {
 		Type     string `json:"type"`
@@ -468,6 +469,7 @@ func (s *relayServer) acceptHello(ws *webSocket, remote string, msg wireMessage)
 		delete(s.clients, ws)
 		s.mu.Unlock()
 		ws.close()
+		s.logEvent("REJECT name=%q address=%s reason=%q", c.Name, remote, "welcome write failed: "+err.Error())
 		return nil, false
 	}
 	go s.safely("client writer", func() { c.outbox.run(s.addBytesOut) })
@@ -714,8 +716,11 @@ func (s *relayServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.close()
+	remote := s.cfg.clientIP(r)
+	agent := cleanText(r.Header.Get("User-Agent"), 80)
 	if s.pending.Add(1) > maxPendingHello {
 		s.pending.Add(-1)
+		s.logEvent("REJECT address=%s reason=server_busy agent=%q", remote, agent)
 		ws.closeWith(1013, "server busy")
 		return
 	}
@@ -725,15 +730,20 @@ func (s *relayServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 			s.pending.Add(-1)
 		}
 	}()
-	remote := s.cfg.clientIP(r)
 	if !s.acquireIP(remote) {
+		s.logEvent("REJECT address=%s reason=too_many_connections limit=%d agent=%q", remote, s.cfg.MaxConnsPerIP, agent)
 		ws.closeWith(1013, "too many connections")
 		return
 	}
 	defer s.releaseIP(remote)
 	var client *relayClient
+	helloRejected := false
+	opened := time.Now()
 	defer func() {
 		if client == nil {
+			if !helloRejected {
+				s.logEvent("NO_HELLO address=%s after=%s reason=%q agent=%q", remote, time.Since(opened).Round(100*time.Millisecond), ws.closeReason(), agent)
+			}
 			return
 		}
 		s.mu.Lock()
@@ -743,9 +753,13 @@ func (s *relayServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 			s.counts.Disconnects.Add(1)
 		}
 		users := len(s.clients)
+		lastState := "never"
+		if !client.LastState.IsZero() {
+			lastState = time.Since(client.LastState).Round(100*time.Millisecond).String() + "_ago"
+		}
 		s.mu.Unlock()
 		if ok {
-			s.logEvent("DISCONNECT name=%q id=%s address=%s users=%d", client.Name, client.ID, remote, users)
+			s.logEvent("DISCONNECT name=%q id=%s address=%s users=%d reason=%q connected=%s last_state=%s", client.Name, client.ID, remote, users, ws.closeReason(), time.Since(client.Joined).Round(time.Second), lastState)
 			s.requestBroadcast()
 			s.broadcastPeers(peerEnvelope{T: "leave", ID: client.ID})
 			s.finishSession(client, time.Now())
@@ -760,6 +774,15 @@ func (s *relayServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 		if err != nil {
+			reason := readFailure(err)
+			if reason == "read_timeout" {
+				if client == nil {
+					reason = "no hello within 12s"
+				} else {
+					reason = fmt.Sprintf("idle: nothing received for %s", clientIdle)
+				}
+			}
+			ws.because(reason)
 			if !errors.Is(err, io.EOF) {
 				ws.closeWith(1002, "invalid frame")
 			}
@@ -780,8 +803,9 @@ func (s *relayServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 				ws.closeWith(1008, "hello required")
 				return
 			}
-			c, ok := s.acceptHello(ws, remote, msg)
+			c, ok := s.acceptHello(ws, remote, agent, msg)
 			if !ok {
+				helloRejected = true
 				return
 			}
 			client = c
@@ -814,7 +838,7 @@ func (s *relayServer) heartbeat() {
 	s.traceHeartbeat(views, s.heartbeatTicks)
 	for _, c := range clients {
 		if !c.Pong.Swap(false) {
-			c.WS.close()
+			c.WS.closeBecause("no_pong: no reply to the relay ping within 5s")
 			continue
 		}
 		c.enqueue(wsPing, nil)

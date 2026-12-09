@@ -29,7 +29,7 @@ func (o *outbox) enqueue(op byte, data []byte) bool {
 	default:
 	}
 	o.stats.SlowDisconnects.Add(1)
-	o.ws.close()
+	o.ws.closeBecause("send_queue_full: not reading fast enough")
 	return false
 }
 
@@ -48,7 +48,7 @@ func (o *outbox) enqueueSnapshot(data []byte) {
 
 func (o *outbox) write(op byte, data []byte, written func(n int)) bool {
 	if err := o.ws.writeFrame(op, data); err != nil {
-		o.ws.close()
+		o.ws.closeBecause("write_failed: " + err.Error())
 		return false
 	}
 	if op != wsPing {

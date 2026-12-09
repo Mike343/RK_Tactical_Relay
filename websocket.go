@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,6 +39,7 @@ type webSocket struct {
 	done   chan struct{}
 	client bool
 	limit  int
+	reason atomic.Pointer[string]
 }
 
 func (ws *webSocket) maxLen() int {
@@ -125,6 +127,38 @@ func upgradeWS(w http.ResponseWriter, r *http.Request) (*webSocket, error) {
 	return &webSocket{conn: conn, reader: rw.Reader, done: make(chan struct{})}, nil
 }
 
+// because records why the connection ended. The first reason wins, so a
+// later read error caused by our own close never hides the real cause.
+func (ws *webSocket) because(reason string) {
+	ws.reason.CompareAndSwap(nil, &reason)
+}
+
+func (ws *webSocket) closeReason() string {
+	if p := ws.reason.Load(); p != nil {
+		return *p
+	}
+	return "unknown"
+}
+
+func (ws *webSocket) closeBecause(reason string) {
+	ws.because(reason)
+	ws.close()
+}
+
+func readFailure(err error) string {
+	var ne net.Error
+	switch {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection_lost: closed without a close frame"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "read_timeout"
+	case errors.Is(err, net.ErrClosed):
+		return "closed_locally"
+	default:
+		return "read_error: " + err.Error()
+	}
+}
+
 func (ws *webSocket) close() {
 	ws.once.Do(func() {
 		close(ws.done)
@@ -173,6 +207,7 @@ func (ws *webSocket) closeWith(code uint16, reason string) {
 	d := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(d, code)
 	copy(d[2:], reason)
+	ws.because(fmt.Sprintf("relay_closed code=%d %s", code, reason))
 	_ = ws.writeFrame(wsClose, d)
 	ws.close()
 }
@@ -256,10 +291,13 @@ func (ws *webSocket) readMessage(onPong func()) (byte, []byte, error) {
 			onPong()
 			continue
 		case wsClose:
-			code := uint16(1000)
+			code := uint16(1005)
+			text := ""
 			if len(frag) >= 2 {
 				code = binary.BigEndian.Uint16(frag)
+				text = strings.ToValidUTF8(string(frag[2:]), "?")
 			}
+			ws.because(fmt.Sprintf("client_closed code=%d %s", code, text))
 			ws.closeWith(code, "")
 			return 0, nil, io.EOF
 		case wsText, wsBinary:

@@ -81,7 +81,7 @@ func (s *relayServer) addPeer(ws *webSocket, pod string) *peerLink {
 	s.peers[pod] = l
 	s.mu.Unlock()
 	if old != nil {
-		old.ws.close()
+		old.ws.closeBecause("replaced by a new link to the same pod")
 	}
 	go l.run(s.addBytesOut)
 	history := s.historySnapshot()
@@ -108,7 +108,7 @@ func (s *relayServer) removePeer(l *peerLink) {
 		}
 	}
 	s.mu.Unlock()
-	s.logEvent("PEER_DOWN pod=%s", l.pod)
+	s.logEvent("PEER_DOWN pod=%s reason=%q", l.pod, l.ws.closeReason())
 	s.requestBroadcast()
 }
 
@@ -120,14 +120,17 @@ func (s *relayServer) runPeer(l *peerLink) {
 			_ = l.ws.conn.SetReadDeadline(time.Now().Add(peerIdle))
 		})
 		if err != nil {
+			l.ws.because(readFailure(err))
 			return
 		}
 		_ = l.ws.conn.SetReadDeadline(time.Now().Add(peerIdle))
 		if op != wsText {
+			l.ws.because("binary frame from peer")
 			return
 		}
 		var env peerEnvelope
 		if json.Unmarshal(data, &env) != nil {
+			l.ws.because("invalid JSON from peer")
 			return
 		}
 		s.handlePeer(l, env)
