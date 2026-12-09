@@ -30,6 +30,12 @@ class Client:
         self.last_count = None
         self.last_team = None
         self.last_telemetry = 0
+        self.ws = None
+        self.started = time.monotonic()
+        self.relay_up_at = 0
+        self.aircraft_at = 0
+        self.warned_no_aircraft = False
+        self.stalls = 0
 
     def offer(self, raw):
         self.generation += 1
@@ -76,6 +82,10 @@ class Client:
         if kind == 8 and req == 1 and len(data)>=AIRCRAFT.size:
             lat, lon, alt, heading, speed, title = AIRCRAFT.unpack_from(data)
             if abs(lat)<=90 and abs(lon)<=180 and all(map(math.isfinite,(alt,heading,speed))):
+                if not self.aircraft_at:
+                    log.info("SimConnect sent the aircraft position after %.1fs: %s",
+                             time.monotonic()-self.started,title.split(b'\0')[0].decode("utf8","replace"))
+                self.aircraft_at = time.monotonic()
                 self.aircraft = dict(lat=lat,lon=lon,altFt=alt,heading=heading,speedKts=speed,
                                      aircraft=title.split(b'\0')[0].decode("utf8","replace"))
         elif kind == 16 and req == TLM and len(data)>=TELEMETRY.size:
@@ -126,15 +136,20 @@ class Client:
                     self.incoming.append(combat_to_panel(msg,self.event_seq))
                 except (KeyError, ValueError, TypeError, struct.error) as e:
                     log.warning("Invalid combat message: %s",e)
-        raise ConnectionError("relay closed")
+        raise ConnectionError("relay closed the connection (code %s %s)"%(ws.close_code,ws.close_reason or ""))
 
     async def relay(self):
+        attempt = 0
         while True:
+            attempt += 1
+            opened = time.monotonic()
             try:
+                if attempt > 1: log.info("Connecting to relay (attempt %d)",attempt)
                 async with connect(self.config["relay_url"],open_timeout=6,close_timeout=2,
                                    ping_interval=15,ping_timeout=15,max_size=65536,proxy=None) as ws:
                     await ws.send(json.dumps(dict(type="hello",protocol=3,id=self.config["player_id"],
-                                                  name=self.config["display_name"])))
+                                                  name=self.config["display_name"],
+                                                  client=self.config.get("client","RKTacticalCompanion"))))
                     # A relay may send a binary snapshot before its welcome.
                     async def welcome():
                         async for message in ws:
@@ -147,7 +162,11 @@ class Client:
                         raise ConnectionError("closed during hello")
                     reply = await asyncio.wait_for(welcome(),8)
                     self.relay_up = True
-                    log.info("Relay welcomed %s",reply.get("name",self.config["display_name"]))
+                    self.relay_up_at = time.monotonic()
+                    self.ws = ws
+                    attempt = 0
+                    log.info("Relay welcomed %s in %.1fs",reply.get("name",self.config["display_name"]),
+                             time.monotonic()-opened)
                     tasks = [asyncio.create_task(self.send(ws)),asyncio.create_task(self.receive(ws))]
                     try:
                         done,_ = await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
@@ -161,6 +180,9 @@ class Client:
                 # websockets handshake and close errors also reconnect.
                 log.warning("Relay %s: %s",type(e).__name__,e)
             finally:
+                if self.relay_up:
+                    log.info("Relay connection ended after %.0fs",time.monotonic()-self.relay_up_at)
+                self.ws = None
                 self.relay_up = False
                 self.outgoing.clear()
                 self.incoming.clear()
@@ -175,9 +197,20 @@ class Client:
         self.offer(empty())
         relay_task = asyncio.create_task(self.relay())
         last_beat = last_note = last_sub = 0
+        last_tick = time.monotonic()
         try:
             while not stop():
                 now = time.monotonic()
+                if now-last_tick > 2:
+                    self.stalls += 1
+                    log.warning("Companion loop stalled for %.1fs; the relay drops a pilot whose ping goes unanswered for 5s",
+                                now-last_tick)
+                last_tick = now
+                if (self.relay_up and not self.aircraft_at and not self.warned_no_aircraft
+                        and now-self.relay_up_at > 15):
+                    log.warning("Connected to the relay, but SimConnect has not sent the aircraft position for %.0fs. "
+                                "Is a flight loaded (not the main menu)?",now-self.relay_up_at)
+                    self.warned_no_aircraft = True
                 for kind,raw in self.sim.packets(): self.packet(kind,raw)
                 self.publish(now)
                 if self.incoming:
@@ -191,9 +224,12 @@ class Client:
                     self.sim.watch(TLM)
                     last_sub=now
                 if now-last_note>=5:
-                    log.info("Contacts: relay frames %d | SimConnect writes %d | SimConnect readbacks %d | last relay update %s",
+                    ws = self.ws
+                    latency = ("%.0fms"%(ws.latency*1000)) if ws is not None and ws.latency else "n/a"
+                    log.info("Contacts: relay frames %d | SimConnect writes %d | SimConnect readbacks %d | last relay update %s | relay %s | ping %s | stalls %d",
                              self.received,self.submitted,self.read_back,
-                             ("%.1fs ago"%(now-self.received_at)) if self.received_at else "none")
+                             ("%.1fs ago"%(now-self.received_at)) if self.received_at else "none",
+                             "up" if self.relay_up else "down",latency,self.stalls)
                     last_note=now
                 await asyncio.sleep(.01)
         finally:

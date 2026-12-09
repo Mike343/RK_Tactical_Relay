@@ -5,6 +5,7 @@ import ctypes as C
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import platform
 from pathlib import Path
 import sys
 import uuid
@@ -16,7 +17,7 @@ from audio import Audio
 from client import Client
 from sim import Sim
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 
 def read_config():
@@ -53,7 +54,9 @@ async def main():
         handlers.append(RotatingFileHandler(ROOT/"companion.log",maxBytes=4_000_000,backupCount=1,encoding="utf8"))
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(message)s",handlers=handlers)
     log = logging.getLogger("RK")
-    log.info("RK Tactical Companion %s | pilot %s | relay %s",VERSION,cfg["display_name"],cfg["relay_url"])
+    cfg["client"]="RKTacticalCompanion/%s (Python)"%VERSION
+    log.info("RK Tactical Companion %s | pilot %s | relay %s | Python %s | Windows %s",VERSION,cfg["display_name"],
+             cfg["relay_url"],sys.version.split()[0],platform.version())
     # SimConnect loads the first entry of SimConnect.cfg for config index 0.
     # Keep SimConnect.cfg in the persistent folder beside the executable.
     sim_cfg = ROOT/"SimConnect.cfg"
@@ -93,6 +96,9 @@ async def main():
             except (OSError,ConnectionError) as e:
                 log.warning("Waiting for simulator: %s",e)
                 await asyncio.sleep(2)
+            except Exception:
+                log.exception("Companion error, restarting in 2 seconds")
+                await asyncio.sleep(2)
             finally: sim.close()
     finally:
         if audio: audio.close()
@@ -131,6 +137,8 @@ if __name__ == "__main__":
     except Exception:
         import traceback
         traceback.print_exc()
+        if logging.getLogger().handlers:
+            logging.getLogger("RK").exception("RK Tactical Companion stopped")
         if "--check-install" not in sys.argv and sys.stdin.isatty():
             input("Press Enter to close.")
         sys.exit(1)

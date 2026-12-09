@@ -65,7 +65,7 @@ async def test():
     async def handler(ws):
         try:
             hello = json.loads(await ws.recv())
-            assert hello == dict(type="hello",protocol=3,id="demo-id",name="Observer")
+            assert hello == dict(type="hello",protocol=3,id="demo-id",name="Observer",client="RKTacticalCompanion")
             await ws.send(json.dumps(dict(type="welcome",id="demo-id")))
             async def collect():
                 async for message in ws:
